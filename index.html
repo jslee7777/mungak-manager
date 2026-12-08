@@ -381,14 +381,14 @@
     ];
 
     /* =========================================================================
-       2. 스마트 Google Apps Script 양방향 연동 코드
+       2. 스마트 Google Apps Script 양방향 연동 코드 (v2: 11열/17열 헤더 자동 인식)
           - A열이 '호실'인 헤더 행 자동 탐지 (상단 제목 행 보존)
-          - '월세 수납장부'의 '비고' 열 자동 탐지(없으면 17번째 열) 및 양방향 동기화
-          - 하단 '합계' 행 자동 제외 및 저장 시 수식/서식 보호
+          - 헤더 이름으로 각 열 인덱스 동적 탐색 (11열 계약명부 / 17열 수납장부)
+          - Date 객체 yyyy-MM-dd 변환(하루 밀림 방지), 쉼표 숫자 정리, 합계 행 수식 보호
        ========================================================================= */
-    const GAS_CODE_TEMPLATE = `// [문각원룸 관리앱] 스마트 Google Apps Script 양방향 연동 코드
-// 대상 시트: '세입자 계약명부', '월세 수납장부'
-// 특징: A열이 '호실'인 헤더 행 자동 탐지, '월세 수납장부' 비고 열 자동 탐지(없으면 17번째 열), 하단 '합계' 행 수식·서식 유지
+    const GAS_CODE_TEMPLATE = `// [문각원룸 관리앱] 스마트 Google Apps Script 양방향 연동 코드 (v2)
+// 대상 시트: '세입자 계약명부'(11열), '월세 수납장부'(17열)
+// 특징: 헤더 이름 기반 열 인덱스 동적 탐색, 날짜 하루 밀림 방지, 비고란 보존, 합계 행 수식 보호
 
 function findHeaderAndSumRows(sheet) {
   const lastRow = Math.max(sheet.getLastRow(), 1);
@@ -397,7 +397,7 @@ function findHeaderAndSumRows(sheet) {
   let sumRow = -1;
   for (let i = 0; i < colA.length; i++) {
     const val = String(colA[i][0] || '').trim();
-    if (headerRow === -1 && val === '호실') {
+    if (headerRow === -1 && val.indexOf('호실') !== -1) {
       headerRow = i + 1;
     } else if (headerRow !== -1 && (val.indexOf('합계') !== -1 || val.indexOf('총계') !== -1)) {
       sumRow = i + 1;
@@ -407,13 +407,54 @@ function findHeaderAndSumRows(sheet) {
   return { headerRow, sumRow };
 }
 
-function findNoteColumnIndex(headerCells) {
-  // 헤더명이 '비고'인 열을 자동 탐지하고, 없으면 17번째 열(인덱스 16) 사용
+function findColIdx(headerCells, keywords, fallbackIdx) {
   for (let c = 0; c < headerCells.length; c++) {
-    const h = String(headerCells[c] || '').trim();
-    if (h === '비고' || h.indexOf('비고') !== -1) return c;
+    const h = String(headerCells[c] || '').replace(/\\s+/g, '').trim();
+    if (!h) continue;
+    for (let k = 0; k < keywords.length; k++) {
+      if (h === keywords[k] || h.indexOf(keywords[k]) !== -1) return c;
+    }
   }
-  return 16;
+  return fallbackIdx;
+}
+
+function formatDateCell(rawVal, dispVal) {
+  if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
+    return Utilities.formatDate(rawVal, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  }
+  const s = String(dispVal || '').trim();
+  if (!s) return '';
+  const m = s.match(/(20\\d{2}|\\d{2})[.\\-\\/]\\s*(\\d{1,2})[.\\-\\/]\\s*(\\d{1,2})/);
+  if (m) {
+    let y = parseInt(m[1], 10);
+    if (y < 100) y += 2000;
+    return y + '-' + ('0' + parseInt(m[2], 10)).slice(-2) + '-' + ('0' + parseInt(m[3], 10)).slice(-2);
+  }
+  return s;
+}
+
+function parseMoneyCell(val) {
+  const cleaned = String(val === null || val === undefined ? '' : val).replace(/,/g, '').replace(/[^0-9.-]/g, '');
+  const n = Number(cleaned);
+  return isNaN(n) ? 0 : n;
+}
+
+function parseDayCell(val) {
+  const m = String(val === null || val === undefined ? '' : val).match(/\\d+/);
+  if (!m) return 0;
+  const n = parseInt(m[0], 10);
+  return (n >= 1 && n <= 31) ? n : 0;
+}
+
+function colNumberToLetter(colNum) {
+  let letter = '';
+  let n = colNum;
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter;
 }
 
 function doGet(e) {
@@ -431,75 +472,97 @@ function doGet(e) {
       return jsonOut({ status: 'error', message: "두 시트의 A열에서 '호실' 헤더 행을 찾을 수 없습니다." });
     }
 
-    const infoValues = infoSheet.getDataRange().getDisplayValues();
-    const payValues = paySheet.getDataRange().getDisplayValues();
-    const noteColIdx = findNoteColumnIndex(payValues[payPos.headerRow - 1] || []);
+    const infoRange = infoSheet.getDataRange();
+    const infoRaw = infoRange.getValues();
+    const infoDisp = infoRange.getDisplayValues();
+    const infoHeaders = infoDisp[infoPos.headerRow - 1] || [];
+
+    // 세입자 계약명부 11열 동적 인덱스 탐색 (기본: 0~10)
+    const idxInfo = {
+      room: findColIdx(infoHeaders, ['호실'], 0),
+      floor: findColIdx(infoHeaders, ['층'], 1),
+      name: findColIdx(infoHeaders, ['세입자명', '세입자', '입주자', '성명', '이름'], 2),
+      phone: findColIdx(infoHeaders, ['연락처', '전화번호', '휴대폰'], 3),
+      startDate: findColIdx(infoHeaders, ['계약시작일', '시작일', '입주일'], 4),
+      endDate: findColIdx(infoHeaders, ['계약만료일', '만료일', '퇴실일'], 5),
+      deposit: findColIdx(infoHeaders, ['보증금'], 6),
+      rent: findColIdx(infoHeaders, ['월세'], 7),
+      payDay: findColIdx(infoHeaders, ['납입일', '약정일'], 8),
+      agency: findColIdx(infoHeaders, ['중개부동산', '부동산', '중개'], 9),
+      payerMemo: findColIdx(infoHeaders, ['입금자명', '입금자', '메모'], 10)
+    };
+
+    const payDisp = paySheet.getDataRange().getDisplayValues();
+    const payHeaders = payDisp[payPos.headerRow - 1] || [];
+    const idxPayRoom = findColIdx(payHeaders, ['호실'], 0);
+    const idxPayNote = findColIdx(payHeaders, ['비고'], 16);
+    const monthColMap = {};
+    for (let m = 1; m <= 12; m++) {
+      monthColMap[m] = findColIdx(payHeaders, [m + '월'], 3 + m);
+    }
 
     // 월세 수납장부 읽기 (헤더 다음 행 ~ 합계 직전 행, 비고 열 포함)
     const payMap = {};
-    const payEnd = payPos.sumRow !== -1 ? payPos.sumRow - 1 : payValues.length;
+    const payEnd = payPos.sumRow !== -1 ? payPos.sumRow - 1 : payDisp.length;
     for (let i = payPos.headerRow; i < payEnd; i++) {
-      const row = payValues[i];
-      const roomKey = String(row[0] || '').trim();
+      const row = payDisp[i];
+      const roomKey = String(row[idxPayRoom] || '').trim();
       if (!roomKey || roomKey.indexOf('합계') !== -1 || roomKey.indexOf('총계') !== -1) continue;
       const payments = {};
       for (let m = 1; m <= 12; m++) {
-        const val = String(row[3 + m] || '').trim();
+        const colIdx = monthColMap[m];
+        const val = row.length > colIdx ? String(row[colIdx] || '').trim() : '';
         if (val) payments[m] = val;
       }
-      const noteVal = row.length > noteColIdx ? String(row[noteColIdx] || '').trim() : '';
+      const noteVal = row.length > idxPayNote ? String(row[idxPayNote] || '').trim() : '';
       payMap[roomKey] = { payments: payments, note: noteVal };
     }
 
     // 세입자 계약명부 읽기 (헤더 다음 행 ~ 합계 직전 행)
     const rooms = [];
-    const infoEnd = infoPos.sumRow !== -1 ? infoPos.sumRow - 1 : infoValues.length;
+    const infoEnd = infoPos.sumRow !== -1 ? infoPos.sumRow - 1 : infoDisp.length;
     for (let i = infoPos.headerRow; i < infoEnd; i++) {
-      const r = infoValues[i];
-      const roomName = String(r[0] || '').trim();
+      const dRow = infoDisp[i];
+      const rRow = infoRaw[i];
+      const roomName = String(dRow[idxInfo.room] || '').trim();
       if (!roomName || roomName.indexOf('합계') !== -1 || roomName.indexOf('총계') !== -1) continue;
-      const floorGuess = roomName.indexOf('1층') !== -1 ? '1층' : (roomName.charAt(0) + '층');
+
+      const floorRaw = idxInfo.floor < dRow.length ? String(dRow[idxInfo.floor] || '').trim() : '';
+      const floorGuess = floorRaw || (roomName.indexOf('1층') !== -1 ? '1층' : (roomName.charAt(0) + '층'));
       const payInfo = payMap[roomName] || { payments: {}, note: '' };
+
       rooms.push({
         id: 'gs_' + i,
         room: roomName,
         floor: floorGuess,
-        name: String(r[1] || '').trim(),
-        phone: String(r[2] || '').trim(),
-        startDate: String(r[3] || '').trim(),
-        endDate: String(r[4] || '').trim(),
-        deposit: Number(String(r[5] || '0').replace(/[^0-9.-]/g, '')) || 0,
-        rent: Number(String(r[6] || '0').replace(/[^0-9.-]/g, '')) || 0,
-        payDay: Number(String(r[7] || '0').replace(/[^0-9]/g, '')) || 0,
-        agency: String(r[8] || '').trim(),
-        payerMemo: String(r[9] || '').trim(),
+        name: String(dRow[idxInfo.name] || '').trim(),
+        phone: String(dRow[idxInfo.phone] || '').trim(),
+        startDate: formatDateCell(rRow[idxInfo.startDate], dRow[idxInfo.startDate]),
+        endDate: formatDateCell(rRow[idxInfo.endDate], dRow[idxInfo.endDate]),
+        deposit: parseMoneyCell(dRow[idxInfo.deposit]),
+        rent: parseMoneyCell(dRow[idxInfo.rent]),
+        payDay: parseDayCell(dRow[idxInfo.payDay]),
+        agency: String(dRow[idxInfo.agency] || '').trim(),
+        payerMemo: String(dRow[idxInfo.payerMemo] || '').trim(),
         note: payInfo.note || '',
         payments: payInfo.payments || {}
       });
     }
 
-    return jsonOut({ status: 'ok', syncedAt: new Date().toISOString(), rooms: rooms });
+    return jsonOut({ status: 'ok', schemaVersion: 2, syncedAt: new Date().toISOString(), rooms: rooms });
   } catch (err) {
     return jsonOut({ status: 'error', message: err.toString() });
   }
 }
 
-function writeSheetPreservingLayout(sheet, defaultHeader, dataRows, hasSumFormulas, noteColOverride) {
+function writeSheetPreservingLayout(sheet, defaultHeader, dataRows, sumColIndexes) {
   let pos = findHeaderAndSumRows(sheet);
   if (pos.headerRow === -1) {
     sheet.getRange(1, 1, 1, defaultHeader.length).setValues([defaultHeader]);
     pos.headerRow = 1;
   }
 
-  // 월세 수납장부 비고 열 헤더가 비어 있으면 자동 생성
-  const writeColCount = noteColOverride ? Math.max(defaultHeader.length, noteColOverride + 1) : defaultHeader.length;
-  if (noteColOverride !== undefined) {
-    const noteHeaderCell = sheet.getRange(pos.headerRow, noteColOverride + 1);
-    if (!String(noteHeaderCell.getDisplayValue() || '').trim()) {
-      noteHeaderCell.setValue('비고');
-    }
-  }
-
+  const colCount = dataRows.length > 0 ? dataRows[0].length : defaultHeader.length;
   const startRow = pos.headerRow + 1;
   const newCount = dataRows.length;
 
@@ -511,23 +574,23 @@ function writeSheetPreservingLayout(sheet, defaultHeader, dataRows, hasSumFormul
       sheet.deleteRows(startRow + newCount, existingCount - newCount);
     }
     if (newCount > 0) {
-      sheet.getRange(startRow, 1, newCount, dataRows[0].length).setValues(dataRows);
+      sheet.getRange(startRow, 1, newCount, colCount).setValues(dataRows);
     }
-    if (hasSumFormulas) {
+    if (Array.isArray(sumColIndexes) && sumColIndexes.length > 0 && newCount > 0) {
       const updatedSumRow = startRow + newCount;
-      const lastDataRow = startRow + Math.max(newCount - 1, 0);
-      if (newCount > 0) {
-        sheet.getRange(updatedSumRow, 6).setFormula('=SUM(F' + startRow + ':F' + lastDataRow + ')');
-        sheet.getRange(updatedSumRow, 7).setFormula('=SUM(G' + startRow + ':G' + lastDataRow + ')');
-      }
+      const lastDataRow = startRow + newCount - 1;
+      sumColIndexes.forEach(function(colIdx) {
+        const colLetter = colNumberToLetter(colIdx + 1);
+        sheet.getRange(updatedSumRow, colIdx + 1).setFormula('=SUM(' + colLetter + startRow + ':' + colLetter + lastDataRow + ')');
+      });
     }
   } else {
     const lastRow = sheet.getLastRow();
     if (lastRow >= startRow) {
-      sheet.getRange(startRow, 1, lastRow - startRow + 1, writeColCount).clearContent();
+      sheet.getRange(startRow, 1, lastRow - startRow + 1, colCount).clearContent();
     }
     if (newCount > 0) {
-      sheet.getRange(startRow, 1, newCount, dataRows[0].length).setValues(dataRows);
+      sheet.getRange(startRow, 1, newCount, colCount).setValues(dataRows);
     }
   }
 }
@@ -540,32 +603,83 @@ function doPost(e) {
     const infoSheet = ss.getSheetByName('세입자 계약명부') || ss.insertSheet('세입자 계약명부');
     const paySheet = ss.getSheetByName('월세 수납장부') || ss.insertSheet('월세 수납장부');
 
-    const infoHeader = ['호실', '세입자명', '연락처', '계약시작일', '계약만료일', '보증금(만원)', '월세(만원)', '납입일', '중개부동산', '입금자명/메모'];
-    const infoData = rooms.map(rm => [
-      rm.room, rm.name, rm.phone, rm.startDate, rm.endDate,
-      rm.deposit, rm.rent, rm.payDay, rm.agency, rm.payerMemo
-    ]);
-    writeSheetPreservingLayout(infoSheet, infoHeader, infoData, true);
+    // 1) 세입자 계약명부 (11열 헤더 기준 기록 및 합계 수식 보호)
+    const infoHeader = ['호실', '층', '세입자명', '연락처', '계약시작일', '계약만료일', '보증금(만원)', '월세(만원)', '납입일', '중개부동산', '입금자명/메모'];
+    const infoPos = findHeaderAndSumRows(infoSheet);
+    const infoHeaders = infoPos.headerRow !== -1
+      ? infoSheet.getRange(infoPos.headerRow, 1, 1, Math.max(infoSheet.getLastColumn(), 11)).getDisplayValues()[0]
+      : infoHeader;
 
-    const payPos = findHeaderAndSumRows(paySheet);
-    const payHeaderRowVals = payPos.headerRow !== -1
-      ? paySheet.getRange(payPos.headerRow, 1, 1, Math.max(paySheet.getLastColumn(), 17)).getDisplayValues()[0]
-      : [];
-    const noteColIdx = findNoteColumnIndex(payHeaderRowVals);
-
-    const payHeader = ['호실', '세입자명', '월세(만원)', '납입일', '1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월','비고'];
-    const payData = rooms.map(rm => {
-      const row = [rm.room, rm.name, rm.rent, rm.payDay];
-      for (let m = 1; m <= 12; m++) {
-        row.push((rm.payments && rm.payments[m]) ? rm.payments[m] : '');
-      }
-      while (row.length < noteColIdx) row.push('');
-      row[noteColIdx] = rm.note || '';
+    const idxInfo = {
+      room: findColIdx(infoHeaders, ['호실'], 0),
+      floor: findColIdx(infoHeaders, ['층'], 1),
+      name: findColIdx(infoHeaders, ['세입자명', '세입자', '입주자', '성명', '이름'], 2),
+      phone: findColIdx(infoHeaders, ['연락처', '전화번호', '휴대폰'], 3),
+      startDate: findColIdx(infoHeaders, ['계약시작일', '시작일', '입주일'], 4),
+      endDate: findColIdx(infoHeaders, ['계약만료일', '만료일', '퇴실일'], 5),
+      deposit: findColIdx(infoHeaders, ['보증금'], 6),
+      rent: findColIdx(infoHeaders, ['월세'], 7),
+      payDay: findColIdx(infoHeaders, ['납입일', '약정일'], 8),
+      agency: findColIdx(infoHeaders, ['중개부동산', '부동산', '중개'], 9),
+      payerMemo: findColIdx(infoHeaders, ['입금자명', '입금자', '메모'], 10)
+    };
+    const infoColWidth = Math.max(11, idxInfo.payerMemo + 1);
+    const infoData = rooms.map(function(rm) {
+      const row = new Array(infoColWidth).fill('');
+      row[idxInfo.room] = rm.room || '';
+      row[idxInfo.floor] = rm.floor || '';
+      row[idxInfo.name] = rm.name || '';
+      row[idxInfo.phone] = rm.phone || '';
+      row[idxInfo.startDate] = rm.startDate || '';
+      row[idxInfo.endDate] = rm.endDate || '';
+      row[idxInfo.deposit] = parseMoneyCell(rm.deposit);
+      row[idxInfo.rent] = parseMoneyCell(rm.rent);
+      row[idxInfo.payDay] = rm.payDay ? Number(rm.payDay) : '';
+      row[idxInfo.agency] = rm.agency || '';
+      row[idxInfo.payerMemo] = rm.payerMemo || '';
       return row;
     });
-    writeSheetPreservingLayout(paySheet, payHeader, payData, false, noteColIdx);
+    writeSheetPreservingLayout(infoSheet, infoHeader, infoData, [idxInfo.deposit, idxInfo.rent]);
 
-    return jsonOut({ status: 'ok', count: rooms.length, syncedAt: new Date().toISOString() });
+    // 2) 월세 수납장부 (17열 헤더 기준 기록 및 비고란 보존)
+    const payHeader = ['호실', '세입자명', '월세(만원)', '납입일', '1월','2월','3월','4월','5월','6월','7월','8월','9월','10월','11월','12월','비고'];
+    const payPos = findHeaderAndSumRows(paySheet);
+    const payHeaders = payPos.headerRow !== -1
+      ? paySheet.getRange(payPos.headerRow, 1, 1, Math.max(paySheet.getLastColumn(), 17)).getDisplayValues()[0]
+      : payHeader;
+
+    const idxPayRoom = findColIdx(payHeaders, ['호실'], 0);
+    const idxPayName = findColIdx(payHeaders, ['세입자명', '세입자', '입주자'], 1);
+    const idxPayRent = findColIdx(payHeaders, ['월세'], 2);
+    const idxPayDay = findColIdx(payHeaders, ['납입일', '약정일'], 3);
+    const idxPayNote = findColIdx(payHeaders, ['비고'], 16);
+    const monthColMap = {};
+    for (let m = 1; m <= 12; m++) {
+      monthColMap[m] = findColIdx(payHeaders, [m + '월'], 3 + m);
+    }
+    if (payPos.headerRow !== -1) {
+      const noteHeaderCell = paySheet.getRange(payPos.headerRow, idxPayNote + 1);
+      if (!String(noteHeaderCell.getDisplayValue() || '').trim()) {
+        noteHeaderCell.setValue('비고');
+      }
+    }
+
+    const payColWidth = Math.max(17, idxPayNote + 1);
+    const payData = rooms.map(function(rm) {
+      const row = new Array(payColWidth).fill('');
+      row[idxPayRoom] = rm.room || '';
+      row[idxPayName] = rm.name || '';
+      row[idxPayRent] = parseMoneyCell(rm.rent);
+      row[idxPayDay] = rm.payDay ? Number(rm.payDay) : '';
+      for (let m = 1; m <= 12; m++) {
+        row[monthColMap[m]] = (rm.payments && rm.payments[m]) ? rm.payments[m] : '';
+      }
+      row[idxPayNote] = rm.note || '';
+      return row;
+    });
+    writeSheetPreservingLayout(paySheet, payHeader, payData, [idxPayRent]);
+
+    return jsonOut({ status: 'ok', schemaVersion: 2, count: rooms.length, syncedAt: new Date().toISOString() });
   } catch (err) {
     return jsonOut({ status: 'error', message: err.toString() });
   }
@@ -1314,6 +1428,27 @@ function jsonOut(obj) {
       return Number(n || 0).toLocaleString('ko-KR');
     }
 
+    function parseMoney(val) {
+      if (typeof val === 'number') return isNaN(val) ? 0 : val;
+      const cleaned = String(val === null || val === undefined ? '' : val).replace(/,/g, '').replace(/[^0-9.-]/g, '');
+      const n = Number(cleaned);
+      return isNaN(n) ? 0 : n;
+    }
+
+    function parsePayDay(val) {
+      if (typeof val === 'number') return (val >= 1 && val <= 31) ? Math.floor(val) : 0;
+      const m = String(val === null || val === undefined ? '' : val).match(/\d+/);
+      if (!m) return 0;
+      const n = parseInt(m[0], 10);
+      return (n >= 1 && n <= 31) ? n : 0;
+    }
+
+    function isVacantRoom(room) {
+      const name = String(room.name || '').trim();
+      const rent = parseMoney(room.rent);
+      return (!name || name === '공실' || name === '(공실)') && rent === 0;
+    }
+
     function escapeHtml(str) {
       return String(str || '')
         .replace(/&/g, '&amp;')
@@ -1688,10 +1823,12 @@ function jsonOut(obj) {
       const m = state.dashboardMonth;
       const currentYear = TODAY.getFullYear();
       const totalRooms = state.rooms.length;
-      const totalDeposit = state.rooms.reduce((s, r) => s + (Number(r.deposit) || 0), 0);
-      const totalRent = state.rooms.reduce((s, r) => s + (Number(r.rent) || 0), 0);
+      const vacantRoomsCount = state.rooms.filter(r => isVacantRoom(r)).length;
+      const occupiedRoomsCount = totalRooms - vacantRoomsCount;
+      const totalDeposit = state.rooms.reduce((s, r) => s + parseMoney(r.deposit), 0);
+      const totalRent = state.rooms.reduce((s, r) => s + parseMoney(r.rent), 0);
 
-      const rentRooms = state.rooms.filter(r => (Number(r.rent) || 0) > 0);
+      const rentRooms = state.rooms.filter(r => !isVacantRoom(r) && parseMoney(r.rent) > 0);
       const settledRooms = rentRooms.filter(r => isRoomSettledForMonth(r, m, currentYear));
       const prepaidRoomsCount = rentRooms.filter(r => !isPaidForMonth(r, m) && getPrepaidStatus(r, currentYear, m).isPrepaid).length;
       const unpaidRooms = rentRooms.filter(r => !isRoomSettledForMonth(r, m, currentYear));
@@ -1735,7 +1872,7 @@ function jsonOut(obj) {
           <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 cursor-pointer hover:border-navy-600 transition" onclick="switchTab('rooms')">
             <div class="text-xs font-semibold text-slate-500">전체 호실</div>
             <div class="mt-1 text-2xl font-bold text-navy-800">${totalRooms}<span class="text-sm font-normal text-slate-500 ml-1">호실</span></div>
-            <div class="mt-1 text-[0.72rem] text-slate-400">월세 약정 ${rentRooms.length}호실</div>
+            <div class="mt-1 text-[0.72rem] text-slate-500">입주 ${occupiedRoomsCount} · 공실 ${vacantRoomsCount}</div>
           </div>
 
           <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
@@ -1954,11 +2091,13 @@ function jsonOut(obj) {
         const paid = isPaidForMonth(r, m);
         const prepaid = getPrepaidStatus(r, currentYear, m);
         const exp = getExpiryStatus(r);
+        const vacant = isVacantRoom(r);
 
-        if (state.roomPayFilter === 'unpaid' && (paid || prepaid.isPrepaid || !(Number(r.rent) > 0))) return false;
+        if (state.roomPayFilter === 'unpaid' && (vacant || paid || prepaid.isPrepaid || !(parseMoney(r.rent) > 0))) return false;
         if (state.roomPayFilter === 'paid' && !paid) return false;
         if (state.roomPayFilter === 'prepaid' && !prepaid.isPrepaid) return false;
         if (state.roomPayFilter === 'urgent' && exp.type !== 'urgent') return false;
+        if (state.roomPayFilter === 'vacant' && !vacant) return false;
 
         if (!q) return true;
         return (
@@ -2014,7 +2153,8 @@ function jsonOut(obj) {
                 {id:'unpaid', label:`${m}월 미납`, activeClass:'bg-red-600 text-white'},
                 {id:'paid', label:`${m}월 납부완료`, activeClass:'bg-emerald-600 text-white'},
                 {id:'prepaid', label:'완납·선납', activeClass:'bg-teal-600 text-white'},
-                {id:'urgent', label:'만기임박', activeClass:'bg-amber-500 text-white'}
+                {id:'urgent', label:'만기임박', activeClass:'bg-amber-500 text-white'},
+                {id:'vacant', label:'공실', activeClass:'bg-slate-700 text-white'}
               ].map(f => `
                 <button type="button" onclick="state.roomPayFilter='${f.id}'; renderRoomsTab();" class="px-3.5 py-2 rounded-xl text-xs font-bold transition ${state.roomPayFilter===f.id ? f.activeClass : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${f.label}</button>
               `).join('')}
@@ -2054,8 +2194,8 @@ function jsonOut(obj) {
         const payVal = (r.payments && r.payments[m]) || '';
         const paid = Boolean(payVal);
         const prepaid = getPrepaidStatus(r, currentYear, m);
-        const isUnpaid = !paid && !prepaid.isPrepaid && (Number(r.rent) || 0) > 0;
-
+        const vacant = isVacantRoom(r);
+        const isUnpaid = !vacant && !paid && !prepaid.isPrepaid && parseMoney(r.rent) > 0;
         const badgeStyle = exp.type === 'urgent'
           ? 'bg-amber-100 text-amber-800 border border-amber-300'
           : exp.type === 'expired'
@@ -2077,7 +2217,11 @@ function jsonOut(obj) {
                   <span class="ml-1.5 font-bold text-slate-900 text-base break-words">${escapeHtml(r.name || '(공실)')}</span>
                 </div>
                 <div class="flex flex-col items-end gap-1 shrink-0">
-                  <span class="px-2 py-0.5 rounded-full text-[0.7rem] font-bold ${badgeStyle}">${exp.label}</span>
+                  ${vacant ? `
+                    <span class="px-2 py-0.5 rounded-full text-[0.7rem] font-extrabold bg-slate-200 text-slate-700">공실</span>
+                  ` : `
+                    <span class="px-2 py-0.5 rounded-full text-[0.7rem] font-bold ${badgeStyle}">${exp.label}</span>
+                  `}
                   ${prepaid.isPrepaid ? `
                     <span class="px-2 py-0.5 rounded-full text-[0.7rem] font-extrabold bg-teal-100 text-teal-800 border border-teal-300">${escapeHtml(prepaid.badgeText)}</span>
                   ` : isUnpaid ? `
@@ -2772,7 +2916,14 @@ function jsonOut(obj) {
         // 덮어쓰기 직전 자동 백업 생성
         createPreSyncBackup('시트 불러오기 직전');
 
-        // 다양한 비고 키(note, remark, remarks, 비고) 호환 정규화
+        // 구버전 Apps Script(10열 기준)로 인한 1열 밀림 현상 자동 감지
+        const shiftedSampleCount = data.rooms.filter(r => {
+          const n = String(r.name || '').trim();
+          const p = String(r.phone || '').trim();
+          return /^[1-9]층$/.test(n) && p && !/^[\d\-\s+]+$/.test(p);
+        }).length;
+
+        // 다양한 비고 키(note, remark, remarks, 비고) 호환 정규화 + 숫자/납입일 정밀 파싱
         state.rooms = data.rooms.map((r, idx) => ({
           id: r.id || ('gs_' + idx),
           room: String(r.room || '').trim(),
@@ -2781,9 +2932,9 @@ function jsonOut(obj) {
           phone: String(r.phone || '').trim(),
           startDate: String(r.startDate || '').trim(),
           endDate: String(r.endDate || '').trim(),
-          deposit: Number(r.deposit) || 0,
-          rent: Number(r.rent) || 0,
-          payDay: Number(r.payDay) || 0,
+          deposit: parseMoney(r.deposit),
+          rent: parseMoney(r.rent),
+          payDay: parsePayDay(r.payDay),
           agency: String(r.agency || '').trim(),
           payerMemo: String(r.payerMemo || '').trim(),
           note: String(r.note ?? r.remark ?? r.remarks ?? r['비고'] ?? '').trim(),
@@ -2793,12 +2944,17 @@ function jsonOut(obj) {
         state.lastSync = formatNowTimestamp();
         localStorage.setItem(STORAGE_KEYS.LAST_SYNC, state.lastSync);
 
-        showUndoBanner(`동기화가 완료되었습니다 (${state.rooms.length}호실). 실수였다면 바로 되돌릴 수 있습니다.`);
-        showToast(
-          `시트에서 ${state.rooms.length}개 호실을 불러왔습니다.`,
-          'success',
-          { label: '↩ 되돌리기', onClick: confirmRestorePreSyncBackup }
-        );
+        if (data.schemaVersion !== 2 && shiftedSampleCount >= 3) {
+          showUndoBanner('⚠️ 1열 밀림이 감지되었습니다! [연동·수첩]의 최신 Apps Script 코드를 복사해 새 버전으로 배포해 주세요.');
+          showToast('구글 시트 Apps Script를 최신 버전(v2)으로 업데이트해 주세요.', 'warning');
+        } else {
+          showUndoBanner(`동기화가 완료되었습니다 (${state.rooms.length}호실). 실수였다면 바로 되돌릴 수 있습니다.`);
+          showToast(
+            `시트에서 ${state.rooms.length}개 호실을 불러왔습니다.`,
+            'success',
+            { label: '↩ 되돌리기', onClick: confirmRestorePreSyncBackup }
+          );
+        }
         renderActiveTab();
       } catch (err) {
         showToast('불러오기 실패: ' + err.message, 'error');
